@@ -545,6 +545,7 @@ def teacher_tab_paper_evaluation():
         evaluate_exam_pages,
         extract_exam_rubric,
         exam_storage_prefix,
+        extract_marking_scheme_from_question_paper,
         upload_page_images,
     )
 
@@ -604,9 +605,46 @@ def teacher_tab_paper_evaluation():
             type=["png", "jpg", "jpeg", "webp", "pdf"],
             key=f"paper_question_{subject_id}_{create_generation}",
         )
+        extracted_scheme_key = f"paper_extracted_scheme_{subject_id}"
+        if question_paper_file is not None:
+            if st.button(
+                "Extract marking scheme and marks from question paper",
+                type="secondary",
+                key=f"extract_paper_scheme_{subject_id}_{create_generation}",
+            ):
+                try:
+                    question_paper_pages = compress_uploaded_pages(
+                        question_paper_file
+                    )
+                    extracted_scheme = extract_marking_scheme_from_question_paper(
+                        question_paper_pages,
+                        total_marks,
+                    )
+                    st.session_state[extracted_scheme_key] = extracted_scheme
+                    st.session_state[
+                        f"paper_create_{subject_id}_marking_generation"
+                    ] = (
+                        st.session_state.get(
+                            f"paper_create_{subject_id}_marking_generation",
+                            0,
+                        )
+                        + 1
+                    )
+                    st.success(
+                        "The module, question, sub-question, and mark structure "
+                        "was extracted from the question paper."
+                    )
+                    st.rerun()
+                except Exception as error:
+                    st.error(
+                        f"Could not extract the marking scheme: {error}"
+                    )
+
+        extracted_scheme = st.session_state.get(extracted_scheme_key)
         marking_scheme, marking_generation_key = render_marking_scheme_editor(
             total_marks,
             f"paper_create_{subject_id}",
+            initial_scheme=extracted_scheme,
         )
         pending_key = f"exam_scheme_pending_{subject_id}"
         try:
@@ -701,13 +739,6 @@ def teacher_tab_paper_evaluation():
                     f"question paper "
                     f"{item['question_paper_marks'] if item['question_paper_marks'] is not None else 'unclear'}"
                 )
-            if report["missing_rubric"]:
-                st.error(
-                    "Expected answer concepts are missing for: "
-                    + ", ".join(report["missing_rubric"])
-                    + ". Enter the concepts in the configuration above, then "
-                    "review again."
-                )
             if report["mark_mismatches"] or report["module_mismatches"]:
                 st.error(
                     "The document marks do not match the configured scheme. "
@@ -735,20 +766,37 @@ def teacher_tab_paper_evaluation():
                     "not show a clear allocation.",
                     key=f"confirm_unclear_marks_{subject_id}_{current_fingerprint}",
                 )
+            document_mismatches = (
+                report["mark_mismatches"] or report["module_mismatches"]
+            )
+            mismatched_marks_confirmed = True
+            if document_mismatches:
+                mismatched_marks_confirmed = st.checkbox(
+                    "I reviewed the mismatched document marks and confirm that "
+                    "the configured marking scheme is correct.",
+                    key=(
+                        f"confirm_mismatched_marks_{subject_id}_"
+                        f"{current_fingerprint}"
+                    ),
+                )
             ready_to_create = (
-                not report["missing_rubric"]
-                and not report["mark_mismatches"]
-                and not report["module_mismatches"]
-                and not report["unconfigured_questions"]
+                not report["unconfigured_questions"]
                 and not report["unconfigured_modules"]
                 and marks_confirmed
+                and mismatched_marks_confirmed
             )
             if st.button(
                 "Confirm scheme and create exam",
                 key=f"confirm_exam_scheme_{subject_id}_{current_fingerprint}",
                 type="primary",
-                disabled=not ready_to_create,
             ):
+                if not ready_to_create:
+                    st.error(
+                        "Resolve the document comparison issues above and "
+                        "complete any required mark verification before creating "
+                        "the exam."
+                    )
+                    st.stop()
                 exam = None
                 uploaded_paths = []
                 documents_saved = False
@@ -1034,8 +1082,7 @@ def teacher_tab_paper_evaluation():
                             for item in report["items"] + report["modules"]
                         )
                         if (
-                            report["missing_rubric"]
-                            or report["mark_mismatches"]
+                            report["mark_mismatches"]
                             or report["module_mismatches"]
                             or report["unconfigured_questions"]
                             or report["unconfigured_modules"]
@@ -1204,8 +1251,7 @@ def teacher_tab_paper_evaluation():
                         edited_scheme,
                     )
                     if (
-                        report["missing_rubric"]
-                        or report["mark_mismatches"]
+                        report["mark_mismatches"]
                         or report["module_mismatches"]
                         or report["unconfigured_questions"]
                         or report["unconfigured_modules"]
@@ -1213,7 +1259,7 @@ def teacher_tab_paper_evaluation():
                         raise ValueError(
                             "The updated scheme does not match the readable "
                             "question/blueprint structure. Correct the structure "
-                            "or expected concepts and try again."
+                            "and try again."
                         )
                     rubric = {
                         "questions": [

@@ -50,6 +50,8 @@ def student_dashboard():
         voice_submissions = get_student_voice_attendance(student_id)
 
     _render_student_profile(student_data, logs)
+    _render_student_contact_info(student_data)
+    _render_assigned_mentor(student_id)
     _render_multipose_face_enrollment(student_data)
     _render_student_privacy_controls(student_data)
     _render_live_class_checkin(student_data)
@@ -79,7 +81,7 @@ def student_dashboard():
 
         stats = stats_map.get(sid,{"total":0, "attended": 0} )
         def unenroll_button():
-                if st.button("Unenroll from tihs course", type='tertiary', width='stretch', icon=':material/delete_forever:'):
+                if st.button("Unenroll from this course", type='tertiary', width='stretch', icon=':material/delete_forever:'):
                     unenroll_student_to_subject(student_id, sid)
                     st.toast(f'Unenrolled from {sub["name"]} successfully!')
                     st.rerun()
@@ -441,6 +443,72 @@ def _render_student_profile(student_data, logs):
     )
 
 
+def _render_student_contact_info(student_data):
+    with st.expander("Parent/guardian contact for attendance alerts"):
+        st.caption(
+            "Keep your USN and a valid parent/guardian email up to date so your "
+            "mentor can send attendance notifications."
+        )
+        with st.form(f"student_contact_info_{student_data['student_id']}"):
+            usn = st.text_input(
+                "USN",
+                value=student_data.get("usn") or "",
+                max_chars=64,
+                help="Letters, numbers, periods, underscores, slashes, and hyphens.",
+            )
+            parent_email = st.text_input(
+                "Parent/guardian email",
+                value=student_data.get("parent_email") or "",
+                autocomplete="email",
+            )
+            submitted = st.form_submit_button(
+                "Save contact details",
+                type="primary",
+            )
+        if submitted:
+            from src.database.db import update_student_contact_info
+
+            try:
+                updated = update_student_contact_info(
+                    student_data["student_id"],
+                    usn,
+                    parent_email,
+                )
+            except ValueError as error:
+                st.error(str(error))
+            except Exception as error:
+                st.error(f"Could not save your contact details: {error}")
+            else:
+                student_data.update(updated)
+                st.session_state.student_data = student_data
+                st.success("Your parent/guardian contact details were saved.")
+                st.rerun()
+
+
+def _render_assigned_mentor(student_id):
+    from src.database.mentor_db import get_student_assigned_mentor
+
+    st.subheader("Assigned mentor")
+    try:
+        mentor = get_student_assigned_mentor(student_id)
+    except Exception as error:
+        st.error(f"Could not load your assigned mentor: {error}")
+        return
+
+    if not mentor:
+        st.info("No mentor assignment has been accepted for your account yet.")
+        return
+
+    st.info(f"Your assigned mentor is **{mentor.get('full_name', 'Mentor')}**.")
+    details = []
+    if mentor.get("email"):
+        details.append(f"Email: {mentor['email']}")
+    if mentor.get("department"):
+        details.append(f"Department: {mentor['department']}")
+    if details:
+        st.caption(" · ".join(details))
+
+
 def _render_recent_checkins(logs):
     import pandas as pd
 
@@ -471,7 +539,7 @@ def _render_recent_checkins(logs):
     st.dataframe(recent, width="stretch", hide_index=True)
 
 
-def check_pose_orientation(pose, yaw):
+def check_pose_orientation(pose, yaw, detected_pose_label=None):
     """Return True if the measured yaw falls in the approximate zone for the requested pose.
 
     Zones are intentionally wide so a natural, comfortable head turn is enough.
@@ -481,18 +549,18 @@ def check_pose_orientation(pose, yaw):
         return False
     if pose == "front":
         # Broadly facing camera — within ±25°
-        return abs(yaw) <= 25
+        return abs(yaw) <= 20
     if pose == "left":
-        # Any noticeable left turn between 15° and 80° left
-        return -80 <= yaw < -15
+        # Accept slight left turns, including measurements that are close to front.
+        return -65 < yaw <= -10
     if pose == "right":
-        # Any noticeable right turn between 15° and 80° right
-        return 15 < yaw <= 80
+        # Accept slight right turns, including measurements near 10-15 degrees.
+        return 10 <= yaw < 65
     if pose == "left_profile":
         # Ear starting to face camera — just past ~40° is enough, no 90° needed
-        return yaw <= -40
+        return yaw <= -65 or detected_pose_label == "left_profile"
     if pose == "right_profile":
-        return yaw >= 40
+        return yaw >= 65 or detected_pose_label == "right_profile"
     return False
 
 
@@ -523,7 +591,17 @@ def get_pose_capture_feedback(pose, analysis):
         return f"Image quality is too low: {reason_str}. Face a light source, hold steady, and retake."
 
     yaw = analysis.get("yaw_degrees", 0.0)
-    if check_pose_orientation(pose, yaw):
+    if check_pose_orientation(
+        pose,
+        yaw,
+        detected_pose_label=analysis.get("pose_label"),
+    ):
+        if pose in {"left", "right"}:
+            eye_width_ratio = analysis.get("eye_width_ratio")
+            if eye_width_ratio is not None and eye_width_ratio < 1.18:
+                if pose == "left":
+                    return "Turn slightly further left so the right ear and cheek become visible."
+                return "Turn slightly further right so the left ear and cheek become visible."
         return None  # accepted — no additional asymmetry gate
 
     # Simple directional guidance only
@@ -532,11 +610,17 @@ def get_pose_capture_feedback(pose, analysis):
         return f"Turn your head back toward the camera — you are facing too far {direction} ({abs(yaw):.0f}°)."
     if pose == "left":
         if yaw >= -15:
-            return "Turn your head gently to the LEFT — just enough so the camera sees your left cheek."
+            return "Your head is still too centered. Turn gently to the LEFT — just enough to see your left cheek."
+        if yaw >= -30:
+            return "Your head is still too centered. Turn left a little more."
+        if yaw < -65:
+            return "Turned too far into full profile. Ease back slightly toward the left."
         return "That is too far left. Ease back a little so your face is still mostly visible."
     if pose == "right":
         if yaw <= 15:
             return "Turn your head gently to the RIGHT — just enough so the camera sees your right cheek."
+        if yaw > 65:
+            return "Turned too far into full profile. Ease back slightly toward the right."
         return "That is too far right. Ease back a little so your face is still mostly visible."
     if pose == "left_profile":
         return (
@@ -832,130 +916,211 @@ def _render_face_pose_guide(pose):
     )
 
 
-def _render_multipose_face_enrollment(student_data):
-    import numpy as np
-    from PIL import Image
+def _render_face_registration_camera(
+    capture_key,
+    status_key,
+    selected_pose,
+    selected_label,
+    reference_embeddings,
+    captures,
+    capture_quality,
+    *,
+    enabled,
+):
+    import hashlib
 
+    import numpy as np
+    from PIL import Image, UnidentifiedImageError
+
+    from src.pipelines.face_pipeline import analyze_face_capture
+    from src.pipelines.face_registration import (
+        evaluate_face_registration_capture,
+        sharpen_face_preview,
+    )
+
+    status = st.session_state.get(status_key)
+    if status:
+        message, is_success = status
+        if is_success:
+            st.success(message)
+        else:
+            st.warning(message)
+
+    if not enabled:
+        st.info("Check the face-consent box above to enable the camera.")
+        return
+
+    photo = st.camera_input(
+        f"Take your {selected_label} photo",
+        key=f"{capture_key}_camera",
+        resolution="720p",
+        help=(
+            "The selected view is a guide. The app saves the photo under the "
+            "orientation it actually detects."
+        ),
+    )
+    if photo is None:
+        return
+
+    photo_hash = hashlib.sha256(photo.getvalue()).hexdigest()
+    processed_key = f"{capture_key}_processed_photo"
+    is_new_photo = st.session_state.get(processed_key) != photo_hash
+
+    try:
+        image = np.asarray(Image.open(photo).convert("RGB"))
+    except (OSError, UnidentifiedImageError):
+        if is_new_photo:
+            st.session_state[processed_key] = photo_hash
+            st.session_state[status_key] = (
+                "Could not read the photo. Please take it again.",
+                False,
+            )
+            st.rerun()
+        return
+
+    st.image(
+        sharpen_face_preview(image),
+        caption=(
+            "Mild local sharpening preview. Face quality and identity are checked "
+            "using the original photo."
+        ),
+        alt="Locally sharpened preview of the captured face photo",
+    )
+    if not is_new_photo:
+        return
+
+    st.session_state[processed_key] = photo_hash
+    result = evaluate_face_registration_capture(
+        analyze_face_capture(image),
+        reference_embeddings,
+    )
+    if result["accepted"]:
+        category = result["category"]
+        replacing_capture = category in captures
+        captures[category] = result["embedding"].tolist()
+        capture_quality[category] = result.get("quality_score")
+        message = result["message"]
+        if category != selected_pose:
+            detected_label = {
+                "front": "Front",
+                "left_profile": "Left profile",
+                "right_profile": "Right profile",
+            }[category]
+            message += (
+                f" Saved under {detected_label}, based on the detected "
+                "orientation."
+            )
+        if replacing_capture:
+            message += " Updated the existing capture for this view."
+        if result["identity_checked"]:
+            message += " The face matches the other accepted photo(s)."
+        else:
+            message += " This photo will be used to check the next views."
+        st.session_state[status_key] = (message, True)
+    else:
+        st.session_state[status_key] = (result["message"], False)
+    st.rerun()
+
+
+def _render_multipose_face_enrollment(student_data):
     student_id = student_data["student_id"]
-    pose_stages = [
-        ("front", "Front", 0.0, 18.0),
-        ("left", "Slight left", -18.0, -75.0),
-        ("right", "Slight right", 18.0, 75.0),
-        ("left_profile", "Left profile", -75.0, -180.0),
-        ("right_profile", "Right profile", 75.0, 180.0),
-    ]
+    poses = (
+        ("front", "Front"),
+        ("left_profile", "Left profile"),
+        ("right_profile", "Right profile"),
+    )
 
     with st.expander("Multi-pose face enrollment"):
-        from src.database.db import get_student_face_templates
+        from src.database.db import (
+            get_student_face_templates,
+            upsert_student_face_template,
+        )
+        from src.pipelines.face_pipeline import (
+            missing_required_face_poses,
+            train_classifier,
+        )
+        from src.pipelines.face_registration import REGISTRATION_POSES
 
-        try:
-            templates = get_student_face_templates(student_id)
-        except Exception:
-            templates = []
-        registered = {row.get("pose_label") for row in templates}
+        templates = get_student_face_templates(student_id)
+        registered = {
+            row.get("pose_label")
+            for row in templates
+            if isinstance(row, dict)
+        }
         captures = st.session_state.setdefault("multi_pose_captures", {})
         capture_quality = st.session_state.setdefault(
             "multi_pose_capture_quality",
             {},
         )
-        completed = registered | set(captures)
-        from src.pipelines.face_pipeline import missing_required_face_poses
+        for pose in tuple(captures):
+            if pose not in REGISTRATION_POSES:
+                captures.pop(pose)
+                capture_quality.pop(pose, None)
 
+        completed = registered | set(captures)
         missing_required = missing_required_face_poses(completed)
-        status_lines = [
-            f"{'✅' if pose in completed else '⬜'} {label}: "
-            f"{'Completed' if pose in completed else 'Pending'}"
-            for pose, label, _, _ in pose_stages
-        ]
-        st.caption(" · ".join(status_lines))
+        st.caption(
+            " · ".join(
+                f"{'✅' if pose in completed else '⬜'} {label}: "
+                f"{'Completed' if pose in completed else 'Pending'}"
+                for pose, label in poses
+            )
+        )
         st.info(
-            "Front, slight left, and slight right poses are required before saving. "
-            "Profile views are optional."
+            "Take three natural photos: one facing forward and one facing each "
+            "side. Each photo is checked locally for face visibility, image "
+            "quality, orientation, and identity. Photo files are not saved to your profile."
         )
         if missing_required:
             missing_labels = [
-                label for pose, label, _, _ in pose_stages
-                if pose in missing_required
+                label for pose, label in poses if pose in missing_required
             ]
-            st.warning("Still required: " + ", ".join(missing_labels))
+            st.warning("Still needed: " + ", ".join(missing_labels))
+
         face_consent = st.checkbox(
             "I consent to storing these pose-specific face templates.",
             key=f"multi_pose_consent_{student_id}",
         )
-        pose_key = f"multi_pose_selected_{student_id}"
-        next_pose = st.session_state.pop(
-            f"multi_pose_advance_{student_id}",
-            None,
-        )
-        if next_pose is not None:
-            st.session_state[pose_key] = next_pose
-        elif pose_key not in st.session_state:
-            st.session_state[pose_key] = next(
-                (pose for pose, _, _, _ in pose_stages if pose not in completed),
-                "front",
-            )
+        pose_labels = dict(poses)
+        selection_key = f"multi_pose_selected_{student_id}"
+        if st.session_state.get(selection_key) not in pose_labels:
+            st.session_state.pop(selection_key, None)
         selected_pose = st.selectbox(
-            "Pose to update",
-            [pose for pose, _, _, _ in pose_stages],
-            format_func=lambda pose: dict((p, label) for p, label, _, _ in pose_stages)[pose],
-            key=pose_key,
+            "Choose which profile to capture",
+            options=[pose for pose, _ in poses],
+            index=None,
+            format_func=lambda pose: pose_labels[pose],
+            placeholder="Select Front, Left profile, or Right profile",
+            key=selection_key,
         )
-        pose_label = dict((p, label) for p, label, _, _ in pose_stages)[selected_pose]
-        st.write(f"Requested view: **{pose_label}**")
-        _render_face_pose_guide(selected_pose)
-        cam_cfg = _get_pose_camera_config(selected_pose)
-        _render_camera_hud_header(cam_cfg)
-        photo = st.camera_input(
-            cam_cfg["camera_label"],
-            key=f"multi_pose_camera_{student_id}_{selected_pose}",
-            disabled=not face_consent,
-        )
-        _render_camera_hud_footer(cam_cfg)
-        if photo is not None:
-            with st.spinner("Checking pose quality..."):
-                image = np.asarray(Image.open(photo).convert("RGB"))
-                from src.pipelines.face_pipeline import analyze_face_capture
+        reference_embeddings = [
+            row["embedding"]
+            for row in templates
+            if isinstance(row, dict) and row.get("embedding") is not None
+        ]
+        if student_data.get("face_embedding") is not None:
+            reference_embeddings.append(student_data["face_embedding"])
+        reference_embeddings.extend(captures.values())
+        if selected_pose is None:
+            st.caption("Choose a profile above to open the camera.")
+        else:
+            _render_face_registration_camera(
+                f"multi_pose_{student_id}_{selected_pose}",
+                f"multi_pose_{student_id}_status",
+                selected_pose,
+                pose_labels[selected_pose],
+                reference_embeddings,
+                captures,
+                capture_quality,
+                enabled=face_consent,
+            )
 
-                analysis = analyze_face_capture(image)
-                feedback = get_pose_capture_feedback(selected_pose, analysis)
-                if feedback:
-                    st.error(feedback)
-                else:
-                        duplicate = any(
-                            float(np.linalg.norm(
-                                np.asarray(existing, dtype=np.float64)
-                                - np.asarray(analysis["embedding"], dtype=np.float64)
-                            )) < 0.08
-                            for pose, existing in captures.items()
-                            if pose != selected_pose
-                        )
-                        if duplicate:
-                            st.warning("This image is too similar to another captured pose.")
-                        else:
-                            captures[selected_pose] = analysis["embedding"].tolist()
-                            capture_quality[selected_pose] = analysis["quality_score"]
-                            next_pose = next(
-                                (
-                                    pose
-                                    for pose, _, _, _ in pose_stages
-                                    if pose not in registered and pose not in captures
-                                ),
-                                None,
-                            )
-                            if next_pose is not None:
-                                st.session_state[
-                                    f"multi_pose_advance_{student_id}"
-                                ] = next_pose
-                            st.rerun()
         if st.button(
             "Save completed poses",
             key=f"save_multi_pose_{student_id}",
             disabled=not face_consent or not captures or bool(missing_required),
             type="primary",
         ):
-            from src.database.db import upsert_student_face_template
-            from src.pipelines.face_pipeline import train_classifier
-
             saved = 0
             for pose, embedding in captures.items():
                 upsert_student_face_template(
@@ -1029,7 +1194,6 @@ def _render_live_class_checkin(student_data):
     import math
 
     import numpy as np
-    from PIL import Image
 
     student_id = student_data["student_id"]
     query_code = st.query_params.get("session-code", "")
@@ -1328,7 +1492,7 @@ def student_screen():
         )
     )
     photo_source = None
-    if login_method == 'FaceID':
+    if not show_registration and login_method == 'FaceID':
         st.info(
             "FaceID compares a live camera image with your saved face template. "
             "Images are processed for matching and are not retained."
@@ -1337,15 +1501,14 @@ def student_screen():
             "I consent to face verification for sign-in or profile setup.",
             key='student_face_signin_consent',
         )
-        if not show_registration:
-            from src.pipelines.face_pipeline import (
-                get_trained_model,
-                load_dlib_models,
-            )
+        from src.pipelines.face_pipeline import (
+            get_trained_model,
+            load_dlib_models,
+        )
 
-            with st.spinner('Preparing FaceID...'):
-                load_dlib_models()
-                get_trained_model()
+        with st.spinner('Preparing FaceID...'):
+            load_dlib_models()
+            get_trained_model()
 
         camera_photo = st.camera_input(
             "Position your face in the center",
@@ -1382,14 +1545,14 @@ def student_screen():
                 st.error("Could not read that image. Choose a valid JPG or PNG photo.")
                 photo_source = None
 
-        if not show_registration and st.button(
+        if st.button(
             "Register or re-enroll instead",
             key="register_student_profile",
         ):
             st.session_state['show_student_registration'] = True
             st.rerun()
 
-        if photo_image is not None and not show_registration:
+        if photo_image is not None:
             from src.pipelines.face_pipeline import identify_student
 
             with st.spinner('AI is scanning..'):
@@ -1423,7 +1586,7 @@ def student_screen():
                         'Face Not Recognized – Student Not Registered.'
                     )
                     show_registration = True
-    else:
+    elif not show_registration:
         st.info(
             "VoiceID can sign in using an enrolled voice profile. Recordings are "
             "processed for matching and are not retained."
@@ -1490,21 +1653,18 @@ def student_screen():
             st.header('Register new Profile')
             st.info(
                 "Your face embedding is stored for FaceID sign-in and matching; "
-                "captured or uploaded photos are processed for matching and not "
-                "retained. Voice enrollment is optional and stores a numeric "
+                "captured photos are analyzed locally, and only face templates "
+                "are saved. Voice enrollment is optional and stores a numeric "
                 "template, not the recording."
             )
             st.subheader("Multi-pose face enrollment")
-            import numpy as np
-            from PIL import Image
-            registration_poses = [
+            registration_poses = (
                 ("front", "Front"),
-                ("left", "Slight left"),
-                ("right", "Slight right"),
                 ("left_profile", "Left profile"),
                 ("right_profile", "Right profile"),
-            ]
+            )
             from src.pipelines.face_pipeline import missing_required_face_poses
+            from src.pipelines.face_registration import REGISTRATION_POSES
 
             registration_captures = st.session_state.setdefault(
                 "registration_multi_pose_captures",
@@ -1514,38 +1674,15 @@ def student_screen():
                 "registration_multi_pose_quality",
                 {},
             )
-            next_pose = st.session_state.pop("registration_multi_pose_advance", None)
-            if next_pose is not None:
-                st.session_state["registration_multi_pose"] = next_pose
-            elif "registration_multi_pose" not in st.session_state:
-                st.session_state["registration_multi_pose"] = next(
-                    (
-                        pose
-                        for pose, _ in registration_poses
-                        if pose not in registration_captures
-                    ),
-                    "front",
-                )
-            registration_pose = st.selectbox(
-                "Capture pose",
-                [pose for pose, _ in registration_poses],
-                format_func=lambda pose: dict(registration_poses)[pose],
-                key="registration_multi_pose",
-            )
-            registration_pose_label = dict(registration_poses)[registration_pose]
-            registration_consent = st.checkbox(
-                "I consent to creating pose-specific face templates.",
+            for pose in tuple(registration_captures):
+                if pose not in REGISTRATION_POSES:
+                    registration_captures.pop(pose)
+                    registration_quality.pop(pose, None)
+
+            face_consent = st.checkbox(
+                "I consent to face biometric processing to create my account.",
                 key="registration_multi_pose_consent",
             )
-            _render_face_pose_guide(registration_pose)
-            reg_cam_cfg = _get_pose_camera_config(registration_pose)
-            _render_camera_hud_header(reg_cam_cfg)
-            registration_camera = st.camera_input(
-                reg_cam_cfg["camera_label"],
-                key=f"registration_multi_pose_camera_{registration_pose}",
-                disabled=not registration_consent,
-            )
-            _render_camera_hud_footer(reg_cam_cfg)
             st.caption(
                 " · ".join(
                     f"{'✅' if pose in registration_captures else '⬜'} {label}: "
@@ -1553,6 +1690,32 @@ def student_screen():
                     for pose, label in registration_poses
                 )
             )
+            pose_labels = dict(registration_poses)
+            selected_registration_pose = st.selectbox(
+                "Choose which profile to capture",
+                options=[pose for pose, _ in registration_poses],
+                index=None,
+                format_func=lambda pose: pose_labels[pose],
+                placeholder="Select Front, Left profile, or Right profile",
+                key="registration_multi_pose_selected",
+            )
+            st.caption(
+                "Choose a profile, then click Take photo. Face consent and "
+                "browser camera permission are required. The detected "
+                "orientation determines where the photo is saved."
+            )
+            if selected_registration_pose is not None:
+                _render_face_registration_camera(
+                    f"registration_multi_pose_{selected_registration_pose}",
+                    "registration_multi_pose_status",
+                    selected_registration_pose,
+                    pose_labels[selected_registration_pose],
+                    list(registration_captures.values()),
+                    registration_captures,
+                    registration_quality,
+                    enabled=face_consent,
+                )
+
             missing_registration_poses = missing_required_face_poses(
                 registration_captures
             )
@@ -1566,51 +1729,24 @@ def student_screen():
                     "Capture all required poses before creating the account: "
                     + ", ".join(missing_labels)
                 )
-            if registration_camera is not None:
-                image = np.asarray(Image.open(registration_camera).convert("RGB"))
-                from src.pipelines.face_pipeline import analyze_face_capture
-                analysis = analyze_face_capture(image)
-                feedback = get_pose_capture_feedback(registration_pose, analysis)
-                if feedback:
-                    st.error(feedback)
-                else:
-                    duplicate = any(
-                        float(np.linalg.norm(
-                            np.asarray(existing, dtype=np.float64)
-                            - np.asarray(analysis["embedding"], dtype=np.float64)
-                        )) < 0.08
-                        for pose, existing in registration_captures.items()
-                        if pose != registration_pose
-                    )
-                    if duplicate:
-                        st.warning("This capture is too similar to a different completed pose.")
-                    else:
-                        registration_captures[registration_pose] = analysis["embedding"].tolist()
-                        registration_quality[registration_pose] = analysis["quality_score"]
-                        next_pose = next(
-                            (
-                                pose
-                                for pose, _ in registration_poses
-                                if pose not in registration_captures
-                            ),
-                            None,
-                        )
-                        if next_pose is not None:
-                            st.session_state["registration_multi_pose_advance"] = next_pose
-                        st.rerun()
-            if not photo_source:
-                st.info('Take or upload a clear face photo above to create your profile.')
             new_name = st.text_input("Enter your name", placeholder='E.g. Zulker')
 
             st.subheader('Optional : Voice Enrollment')
             st.info("Voice enrollment can be used as an alternative check-in method.")
-            face_consent = st.checkbox(
-                "I consent to face biometric processing to create my account."
-            )
             voice_consent = st.checkbox(
                 "I also consent to voice biometric processing (optional)."
             )
 
+            contact_columns = st.columns(2)
+            new_usn = contact_columns[0].text_input(
+                "USN",
+                max_chars=64,
+                help="Letters, numbers, periods, underscores, slashes, and hyphens.",
+            )
+            parent_email = contact_columns[1].text_input(
+                "Parent/guardian email",
+                autocomplete="email",
+            )
 
             audio_data = None
 
@@ -1634,54 +1770,66 @@ def student_screen():
                 )
                 if missing_registration_poses:
                     st.error(
-                        "Account not created. Capture the front, slight left, "
-                        "and slight right poses first."
+                        "Account not created. Capture a front, left-profile, and "
+                        "right-profile photo first."
                     )
                 elif new_name:
-                    with st.spinner('Creating profile..'):
-                        from src.database.db import (
-                            create_student,
-                            upsert_student_face_template,
-                        )
-                        from src.pipelines.face_pipeline import train_classifier
-                        from src.pipelines.voice_pipeline import get_voice_embedding
+                    if not new_usn.strip() or not parent_email.strip():
+                        st.warning("Enter both a USN and a parent/guardian email.")
+                    else:
+                        with st.spinner('Creating profile..'):
+                            from src.database.db import (
+                                create_student,
+                                upsert_student_face_template,
+                            )
+                            from src.pipelines.face_pipeline import train_classifier
+                            from src.pipelines.voice_pipeline import get_voice_embedding
 
-                        front_embedding = registration_captures["front"]
-                        voice_emb = None
-                        if audio_data and voice_consent:
-                            voice_emb = get_voice_embedding(audio_data.getvalue())
+                            front_embedding = registration_captures["front"]
+                            voice_emb = None
+                            if audio_data and voice_consent:
+                                voice_emb = get_voice_embedding(audio_data.getvalue())
 
-                        response_data = create_student(
-                            new_name,
-                            face_embedding=front_embedding,
-                            voice_embedding=voice_emb,
-                            face_consent=face_consent,
-                            voice_consent=voice_consent,
-                        )
-                        if response_data:
-                            student_id = response_data[0]["student_id"]
-                            for pose, embedding in registration_captures.items():
-                                upsert_student_face_template(
-                                    student_id,
-                                    pose,
-                                    embedding,
-                                    image_quality_score=registration_quality.get(pose),
+                            try:
+                                response_data = create_student(
+                                    new_name,
+                                    new_usn,
+                                    parent_email,
+                                    face_embedding=front_embedding,
+                                    voice_embedding=voice_emb,
+                                    face_consent=face_consent,
+                                    voice_consent=voice_consent,
                                 )
-                            st.session_state.pop(
-                                "registration_multi_pose_captures",
-                                None,
-                            )
-                            st.session_state.pop(
-                                "registration_multi_pose_quality",
-                                None,
-                            )
-                            train_classifier()
-                            st.session_state.is_logged_in = True
-                            st.session_state.user_role = 'student'
-                            st.session_state.student_data = response_data[0]
-                            st.session_state['show_student_registration'] = False
-                            st.toast(f'Profile Created! Hi {new_name}!')
-                            st.rerun()
+                            except ValueError as error:
+                                st.error(str(error))
+                                response_data = None
+                            except Exception as error:
+                                st.error(f"Could not create the student profile: {error}")
+                                response_data = None
+                            if response_data:
+                                student_id = response_data[0]["student_id"]
+                                for pose, embedding in registration_captures.items():
+                                    upsert_student_face_template(
+                                        student_id,
+                                        pose,
+                                        embedding,
+                                        image_quality_score=registration_quality.get(pose),
+                                    )
+                                st.session_state.pop(
+                                    "registration_multi_pose_captures",
+                                    None,
+                                )
+                                st.session_state.pop(
+                                    "registration_multi_pose_quality",
+                                    None,
+                                )
+                                train_classifier()
+                                st.session_state.is_logged_in = True
+                                st.session_state.user_role = 'student'
+                                st.session_state.student_data = response_data[0]
+                                st.session_state['show_student_registration'] = False
+                                st.toast(f'Profile Created! Hi {new_name}!')
+                                st.rerun()
                 else:
                     st.warning('Please enter your name!')
 

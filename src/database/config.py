@@ -103,3 +103,11 @@ def get_smtp_config():
             _read_secret("SMTP_USE_TLS") or "true"
         ).lower() == "true",
     }
+
+
+def get_brevo_config():
+    return {
+        "api_key": _read_secret("BREVO_API_KEY"),
+        "sender_email": _read_secret("SENDER_EMAIL"),
+        "sender_name": _read_secret("SENDER_NAME"),
+    }

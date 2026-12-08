@@ -22,15 +22,17 @@ class MatchFaceEmbeddingsTests(unittest.TestCase):
             'student_ids': [10, 20, 30],
         }
 
-    def test_registration_requires_front_and_both_slight_side_poses(self):
+    def test_registration_requires_front_and_both_profile_views(self):
         self.assertEqual(
             missing_required_face_poses({"front", "left"}),
-            ["right"],
+            ["left_profile", "right_profile"],
         )
         self.assertEqual(
-            missing_required_face_poses(
-                {"front", "left", "right", "left_profile"}
-            ),
+            missing_required_face_poses({"front", "left_profile"}),
+            ["right_profile"],
+        )
+        self.assertEqual(
+            missing_required_face_poses({"front", "left_profile", "right_profile"}),
             [],
         )
 

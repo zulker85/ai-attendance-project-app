@@ -122,6 +122,25 @@ def render_marking_scheme_editor(total_marks, namespace, initial_scheme=None):
                 step=1.0,
                 key=_widget_key(widget_namespace, module_id, "max"),
             )
+            module_reference = st.text_area(
+                f"{module_name or f'Module {module_index}'} reference "
+                "(optional)",
+                value=(
+                    initial_module.get("reference", "")
+                    if isinstance(initial_module.get("reference"), str)
+                    else ""
+                ),
+                placeholder=(
+                    "Add notes, a topic list, textbook page, syllabus section, "
+                    "or other reference material"
+                ),
+                key=_widget_key(
+                    widget_namespace,
+                    module_id,
+                    "reference",
+                ),
+                height=100,
+            )
             raw_questions = []
             group_labels = {}
             for question_id in question_ids:
@@ -359,6 +378,7 @@ def render_marking_scheme_editor(total_marks, namespace, initial_scheme=None):
                 "module_id": module_id,
                 "name": module_name,
                 "max_marks": module_max,
+                "reference": module_reference.strip(),
                 "questions": questions,
                 "or_groups": or_groups,
             })
@@ -393,6 +413,11 @@ def render_marking_scheme_summary(marking_scheme, total_marks):
             f"**{module.get('name', 'Module')} — "
             f"{float(module.get('max_marks') or 0):g} marks**"
         )
+        if str(module.get("reference", "")).strip():
+            st.caption(
+                "Reference: "
+                + str(module["reference"]).strip().replace("\n", " ")
+            )
         for question in module.get("questions", []):
             st.caption(
                 f"{question['label']}: {float(question['max_marks']):g} marks"

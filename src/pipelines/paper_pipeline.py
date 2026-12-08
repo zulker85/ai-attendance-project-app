@@ -1,6 +1,7 @@
 import json
 import logging
 import math
+import re
 import time
 import uuid
 from copy import deepcopy
@@ -301,6 +302,14 @@ def create_blueprint_rubric(page_images, total_marks):
 def _read_mark(value, target_id, source_name):
     if value is None:
         return None
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        match = re.fullmatch(
+            r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:marks?|pts?|points?)?",
+            normalized,
+        )
+        if match:
+            value = match.group(1)
     try:
         marks = float(value)
     except (TypeError, ValueError) as error:
@@ -326,6 +335,175 @@ def _manual_checkpoints(value):
     ]
 
 
+def extract_marking_scheme_from_question_paper(page_images, total_marks):
+    response = _call_vision_json(
+        "Inspect the uploaded question paper and extract its marking structure. "
+        "Return JSON with a 'modules' array. Each module needs 'name', "
+        "'max_marks', and 'questions'. Each question needs 'label', 'max_marks', "
+        "'or_group_label' (null or a short label such as A), and 'subquestions'. "
+        "Sub-questions need 'label' and 'max_marks'. Read only marks visibly "
+        "printed in the question paper. Do not infer, allocate, or invent marks. "
+        "Use JSON numbers, not strings or text. Include every module, question, "
+        "and sub-question shown. If the paper has no named sections, use one "
+        "module named 'Module 1'.\n"
+        f"The exam total is {float(total_marks):g} marks.",
+        page_images,
+    )
+    if not isinstance(response, dict):
+        raise ValueError("The AI returned an invalid question-paper structure.")
+
+    raw_modules = response.get("modules")
+    if not isinstance(raw_modules, list) or not raw_modules:
+        raise ValueError("No module or question structure was found in the question paper.")
+
+    modules = []
+    module_total = 0.0
+    for module_index, raw_module in enumerate(raw_modules, start=1):
+        if not isinstance(raw_module, dict):
+            raise ValueError("The AI returned an invalid module structure.")
+        name = str(raw_module.get("name", "")).strip()
+        if not name:
+            name = f"Module {module_index}"
+        try:
+            module_max = float(raw_module.get("max_marks"))
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"Could not read the marks for {name}.") from error
+        if not math.isfinite(module_max) or module_max <= 0:
+            raise ValueError(f"Could not read valid marks for {name}.")
+
+        raw_questions = raw_module.get("questions")
+        if not isinstance(raw_questions, list) or not raw_questions:
+            raise ValueError(f"No questions were found in {name}.")
+
+        questions = []
+        question_total = 0.0
+        group_labels = {}
+        for raw_question in raw_questions:
+            if not isinstance(raw_question, dict):
+                raise ValueError(f"{name} contains an invalid question.")
+            label = str(raw_question.get("label", "")).strip()
+            if not label:
+                raise ValueError(f"{name} contains an unlabeled question.")
+            try:
+                question_max = float(raw_question.get("max_marks"))
+            except (TypeError, ValueError) as error:
+                raise ValueError(
+                    f"Could not read the marks for {label}.",
+                ) from error
+            if not math.isfinite(question_max) or question_max <= 0:
+                raise ValueError(f"Could not read valid marks for {label}.")
+
+            raw_subquestions = raw_question.get("subquestions") or []
+            if not isinstance(raw_subquestions, list):
+                raise ValueError(f"{label} has an invalid sub-question list.")
+            subquestions = []
+            subquestion_total = 0.0
+            for raw_subquestion in raw_subquestions:
+                if not isinstance(raw_subquestion, dict):
+                    raise ValueError(f"{label} contains an invalid sub-question.")
+                sub_label = str(raw_subquestion.get("label", "")).strip()
+                if not sub_label:
+                    raise ValueError(f"{label} contains an unlabeled sub-question.")
+                try:
+                    sub_max = float(raw_subquestion.get("max_marks"))
+                except (TypeError, ValueError) as error:
+                    raise ValueError(
+                        f"Could not read the marks for {sub_label}.",
+                    ) from error
+                if not math.isfinite(sub_max) or sub_max <= 0:
+                    raise ValueError(f"Could not read valid marks for {sub_label}.")
+                subquestion_total += sub_max
+                subquestions.append({
+                    "subquestion_id": uuid.uuid4().hex,
+                    "label": sub_label,
+                    "max_marks": sub_max,
+                    "rubric_notes": "",
+                    "checkpoints": [],
+                })
+
+            if subquestions and not math.isclose(
+                subquestion_total,
+                question_max,
+                abs_tol=0.01,
+            ):
+                raise ValueError(
+                    f"The sub-question marks for {label} do not add up to "
+                    f"{question_max:g} marks."
+                )
+
+            or_group_label = raw_question.get("or_group_label")
+            or_group_label = (
+                str(or_group_label).strip()
+                if or_group_label is not None
+                else ""
+            )
+            normalized_group = or_group_label.casefold()
+            if normalized_group:
+                group_labels.setdefault(normalized_group, or_group_label)
+                or_group_id = normalized_group
+            else:
+                or_group_id = None
+
+            questions.append({
+                "question_id": uuid.uuid4().hex,
+                "label": label,
+                "max_marks": question_max,
+                "compulsory": or_group_id is None,
+                "or_group_id": or_group_id,
+                "subquestions": subquestions,
+                "checkpoints": [],
+                "rubric_notes": "",
+            })
+            question_total += question_max
+
+        if not math.isclose(question_total, module_max, abs_tol=0.01):
+            if not any(
+                question["or_group_id"] is not None
+                for question in questions
+            ):
+                raise ValueError(
+                    f"The question marks in {name} do not add up to "
+                    f"{module_max:g} marks."
+                )
+
+        or_groups = []
+        for group_index, (normalized_group, group_label) in enumerate(
+            group_labels.items(),
+            start=1,
+        ):
+            alternatives = [
+                question
+                for question in questions
+                if question["or_group_id"] == normalized_group
+            ]
+            for question in alternatives:
+                question["or_group_id"] = f"or-group-{module_index}-{group_index}"
+            or_groups.append({
+                "group_id": f"or-group-{module_index}-{group_index}",
+                "label": group_label,
+                "allowed_attempts": 1,
+                "policy": "highest_scoring",
+            })
+
+        modules.append({
+            "module_id": uuid.uuid4().hex,
+            "name": name,
+            "max_marks": module_max,
+            "reference": "",
+            "questions": questions,
+            "or_groups": or_groups,
+        })
+        module_total += module_max
+
+    if not math.isclose(module_total, float(total_marks), abs_tol=0.01):
+        raise ValueError(
+            f"The extracted module marks total {module_total:g}, but the "
+            f"exam total is {float(total_marks):g}. Check the question paper."
+        )
+
+    return {"modules": modules, "alternative_policy": "highest_scoring"}
+
+
 def extract_exam_rubric(blueprint_pages, question_paper_pages, marking_scheme):
     targets = get_scoring_targets(marking_scheme)
     prompt = (
@@ -337,6 +515,8 @@ def extract_exam_rubric(blueprint_pages, question_paper_pages, marking_scheme):
         "(blueprint_marks) and question paper (question_paper_marks). Use null "
         "for marks that are not clearly visible. Do not infer missing marks or "
         "invent checkpoints; use an empty checkpoint array when unclear. Also "
+        "Return mark values as JSON numbers or null, never strings containing "
+        "the word 'marks' or any other text. "
         "list any question/sub-question labels and module/section labels visible "
         "in either document that are not configured. Return a JSON object with "
         "'items', 'modules', 'unconfigured_questions', and "
@@ -647,6 +827,8 @@ def evaluate_configured_exam(marking_scheme, page_images=None, text_answers=None
     prompt = (
         "Evaluate each configured exam item independently against its answer-key "
         "checkpoints. Do not compare or transfer marks between items. "
+        "When a module_reference is supplied, use it only as optional context "
+        "for judging the module's answer. "
         + attempt_instruction
         + " Return a JSON object with an 'items' array containing exactly these ids:\n"
         + json.dumps(
@@ -656,6 +838,8 @@ def evaluate_configured_exam(marking_scheme, page_images=None, text_answers=None
                     "question_no": target["question_no"],
                     "max_marks": target["max_marks"],
                     "checkpoints": target["checkpoints"],
+                    "module_name": target.get("module_name", ""),
+                    "module_reference": target.get("module_reference", ""),
                     **(
                         {"student_answer": str(text_answers[target["target_id"]])}
                         if page_images is None

@@ -123,13 +123,21 @@ single-embedding profiles remain supported; the application also falls back to
 has not enrolled additional poses. Supabase service-role access is required,
 and raw embeddings are never displayed in the UI.
 
-In the Student Portal, open **Multi-pose face enrollment**, consent to
-biometric processing, and capture Front, slight left, and slight right views;
-all three are required before creating a profile or saving enrollment templates.
-An on-screen face frame and direction cue guide each capture. Left and right
-profile views are optional. Blurry, dark, multiple-face,
-duplicate, or misaligned captures are rejected and can be retried. Saving
-templates does not overwrite other saved poses.
+In the Student Portal, open **Multi-pose face enrollment** and consent to
+biometric processing. Choose Front, Left profile, or Right profile to open the
+camera for that view. Capture three natural photos: one facing forward and one
+facing each side. The camera does not enforce a pose or use live guides or a
+countdown. After each photo, local dlib/OpenCV face analysis checks that exactly
+one face is visible, the image quality is usable, and the actual orientation is
+front, left profile, or right profile. The detected orientation determines its
+saved category, regardless of which view the student intended to capture.
+Captured embeddings are compared with the first accepted view and, when
+available, the student's saved templates using the existing face-matching
+threshold. The UI can show a mild, local sharpening preview, but quality and
+identity checks always use the original photo; genuinely blurry captures still
+need to be retaken. Photo files are processed in memory and are not retained or
+sent to Gemini. Dark, unclear, multiple-face, or identity-mismatched captures
+can also be retaken. Existing saved templates are kept when new views are saved.
 
 During classroom face analysis, strong matches are recognized automatically,
 borderline matches are kept for teacher review, and unmatched faces are not
@@ -161,6 +169,40 @@ with the C++ build workload before installing `requirements.txt`. Resemblyzer
 depends on `webrtcvad`, which compiles a native extension. Then run
 `python -m pip install -r requirements.txt` from the project root and restart
 Streamlit.
+
+## Parent attendance notifications
+
+After the base `students`, `mentors`, `mentor_mentees`, `subjects`,
+`subject_students`, and `attendance_logs` tables exist, run
+`sql/parent_attendance_notifications.sql` in the Supabase SQL Editor. The
+migration adds a case-insensitively unique USN, a per-mentor attendance
+threshold (default 75%), and service-role-protected notification history.
+Existing students can add or update their USN and parent/guardian email from
+the student portal; new registrations require both fields.
+
+Configure these values in `.streamlit/secrets.toml` or as server environment
+variables. Use the API key from your Brevo account and a verified sender
+address:
+
+```toml
+BREVO_API_KEY = "your-brevo-api-key"
+SENDER_EMAIL = "attendance@example.edu"
+SENDER_NAME = "SmartAttend"
+```
+
+Keep the Brevo API key and Supabase service-role key server-side; never commit
+them or expose them in browser code. Mentors can set their threshold in
+**Low Attendance Alerts**, filter shortages by student or subject, and manually
+send an individual or bulk email. Attendance is recalculated before each send
+and grouped by class session, with timestamp fallback for legacy
+attendance rows. Mentors can send another email on a later click whenever the
+student remains below the threshold; there is no seven-day cooldown. The
+database prevents overlapping sends for the same student/subject while a
+notification is in progress. Brevo API acceptance is recorded as **Sent**;
+delivery remains **Unknown** unless a verified Brevo webhook is configured.
+
+Run the focused tests with
+`python -m unittest tests.test_parent_attendance_notifications`.
 
 ## Live, trust-aware class check-in
 

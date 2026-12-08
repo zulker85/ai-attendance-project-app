@@ -1,5 +1,6 @@
 import logging
 import math
+import re
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
@@ -11,6 +12,9 @@ from src.database.config import supabase
 
 
 logger = logging.getLogger(__name__)
+
+_PARENT_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_USN_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9./_-]{0,63}$")
 
 
 def _show_connection_error():
@@ -144,8 +148,26 @@ def delete_student_face_templates(student_id, pose_label=None):
         query = query.eq('pose_label', pose_label)
     return query.execute().data or []
 
+def normalize_usn(usn):
+    normalized = str(usn or "").strip().upper()
+    if not _USN_PATTERN.fullmatch(normalized):
+        raise ValueError(
+            "Enter a USN containing 1-64 letters, numbers, or . / _ - characters."
+        )
+    return normalized
+
+
+def validate_parent_email(email):
+    normalized = str(email or "").strip().lower()
+    if not _PARENT_EMAIL_PATTERN.fullmatch(normalized):
+        raise ValueError("Enter a valid parent or guardian email address.")
+    return normalized
+
+
 def create_student(
     new_name,
+    usn,
+    parent_email,
     face_embedding=None,
     voice_embedding=None,
     face_consent=False,
@@ -156,13 +178,44 @@ def create_student(
     consented_at = datetime.now(timezone.utc).isoformat()
     data = {
         'name': new_name,
+        'usn': normalize_usn(usn),
+        'parent_email': validate_parent_email(parent_email),
         'face_embedding': face_embedding,
         'voice_embedding': voice_embedding,
         'face_consent_at': consented_at if face_consent else None,
         'voice_consent_at': consented_at if voice_consent else None,
     }
-    response = supabase.table('students').insert(data).execute()
+    try:
+        response = supabase.table('students').insert(data).execute()
+    except APIError as error:
+        if "students_usn_unique_idx" in str(error):
+            raise ValueError("This USN is already registered.") from error
+        raise
     return response.data
+
+
+def update_student_contact_info(student_id, usn, parent_email):
+    if not student_id:
+        raise ValueError("A student ID is required.")
+    updates = {
+        "usn": normalize_usn(usn),
+        "parent_email": validate_parent_email(parent_email),
+    }
+    try:
+        response = (
+            supabase.table("students")
+            .update(updates)
+            .eq("student_id", student_id)
+            .select("student_id,usn,parent_email")
+            .execute()
+        )
+    except APIError as error:
+        if "students_usn_unique_idx" in str(error):
+            raise ValueError("This USN is already registered.") from error
+        raise
+    if not response.data:
+        raise ValueError("Could not update the student contact details.")
+    return response.data[0]
 
 
 def save_student_voice_profile(student_id, voice_embedding):

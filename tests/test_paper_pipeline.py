@@ -14,6 +14,7 @@ from src.pipelines.paper_pipeline import (
     evaluate_configured_exam,
     evaluate_exam_pages,
     extract_exam_rubric,
+    extract_marking_scheme_from_question_paper,
     exam_storage_prefix,
     upload_page_images,
 )
@@ -202,6 +203,110 @@ class PaperPipelineTests(unittest.TestCase):
         )
         self.assertEqual(len(report["mark_mismatches"]), 1)
         self.assertEqual(report["mark_mismatches"][0]["question_no"], "Q1(a)")
+
+    def test_extract_marking_scheme_from_question_paper(self):
+        response = {
+            "modules": [
+                {
+                    "name": "Module 1",
+                    "max_marks": 20,
+                    "questions": [
+                        {
+                            "label": "Q1",
+                            "max_marks": 10,
+                            "or_group_label": None,
+                            "subquestions": [
+                                {"label": "Q1(a)", "max_marks": 4},
+                                {"label": "Q1(b)", "max_marks": 6},
+                            ],
+                        },
+                        {
+                            "label": "Q2",
+                            "max_marks": 10,
+                            "or_group_label": "A",
+                            "subquestions": [],
+                        },
+                        {
+                            "label": "Q3",
+                            "max_marks": 10,
+                            "or_group_label": "A",
+                            "subquestions": [],
+                        },
+                    ],
+                }
+            ]
+        }
+        with patch(
+            "src.pipelines.paper_pipeline._call_vision_json",
+            return_value=response,
+        ):
+            scheme = extract_marking_scheme_from_question_paper(
+                [b"question paper"],
+                20,
+            )
+
+        module = scheme["modules"][0]
+        self.assertEqual(module["max_marks"], 20)
+        first_question = module["questions"][0]
+        self.assertEqual(first_question["subquestions"][0]["max_marks"], 4)
+        self.assertEqual(first_question["subquestions"][1]["max_marks"], 6)
+        self.assertEqual(len(module["or_groups"]), 1)
+        self.assertEqual(module["or_groups"][0]["label"], "A")
+
+    def test_extract_exam_rubric_accepts_marks_with_text(self):
+        scheme = {
+            "modules": [
+                {
+                    "module_id": "module-1",
+                    "name": "Module 1",
+                    "max_marks": 10,
+                    "or_groups": [],
+                    "questions": [
+                        {
+                            "question_id": "question-1a",
+                            "label": "Q1(a)",
+                            "max_marks": 10,
+                            "compulsory": True,
+                            "or_group_id": None,
+                            "rubric_notes": "",
+                            "subquestions": [],
+                        }
+                    ],
+                }
+            ]
+        }
+        response = {
+            "items": [
+                {
+                    "id": "question-1a",
+                    "checkpoints": [],
+                    "blueprint_marks": "10 marks",
+                    "question_paper_marks": "10 pts",
+                }
+            ],
+            "modules": [
+                {
+                    "id": "module-1",
+                    "blueprint_marks": "10 marks",
+                    "question_paper_marks": 10,
+                }
+            ],
+            "unconfigured_questions": [],
+            "unconfigured_modules": [],
+        }
+        with patch(
+            "src.pipelines.paper_pipeline._call_vision_json",
+            return_value=response,
+        ):
+            _, report = extract_exam_rubric(
+                [b"blueprint"],
+                [b"question paper"],
+                scheme,
+            )
+
+        self.assertEqual(report["mark_mismatches"], [])
+        self.assertEqual(report["module_mismatches"], [])
+        self.assertEqual(report["items"][0]["blueprint_marks"], 10)
 
     def test_configured_exam_evaluates_mixed_or_subquestions_independently(self):
         scheme = {

@@ -289,6 +289,25 @@ def get_assigned_mentees(mentor_id):
     return mentees
 
 
+def get_student_assigned_mentor(student_id):
+    if not student_id:
+        raise ValueError("A student ID is required.")
+    rows = (
+        supabase.table("mentor_mentees")
+        .select("mentors!inner(full_name,email,department,is_active)")
+        .eq("student_id", student_id)
+        .eq("is_active", True)
+        .eq("status", "accepted")
+        .eq("mentors.is_active", True)
+        .limit(1)
+        .execute()
+        .data
+    )
+    if not rows:
+        return None
+    return rows[0].get("mentors") or None
+
+
 def get_mentee_profile(student_id, mentor_id=None):
     query = supabase.table("students").select("*").eq("student_id", student_id).limit(1)
     students = query.execute().data

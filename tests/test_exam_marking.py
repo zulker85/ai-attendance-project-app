@@ -3,6 +3,7 @@ import unittest
 
 from src.pipelines.exam_marking import (
     calculate_exam_result,
+    get_scoring_targets,
     subquestion_label,
     target_scores_from_result,
     validate_marking_scheme,
@@ -125,6 +126,17 @@ def _evaluate_or_attempt(answer_text, awarded_marks):
 
 
 class ExamMarkingTests(unittest.TestCase):
+    def test_scoring_targets_include_module_reference(self):
+        scheme = _three_module_scheme()
+        scheme["modules"][0]["reference"] = "Database normalization chapters 4-6"
+        targets = get_scoring_targets(scheme)
+
+        self.assertEqual(
+            targets[0]["module_reference"],
+            "Database normalization chapters 4-6",
+        )
+        self.assertEqual(targets[0]["module_name"], "Module 1")
+
     def test_validates_three_dynamic_modules_and_subquestion_allocations(self):
         scheme = _three_module_scheme()
 

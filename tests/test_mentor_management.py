@@ -15,8 +15,13 @@ from src.database.mentor_db import (
     end_mentor_assignment,
     reject_mentor_assignment_request,
     request_students_for_mentor,
+    get_student_assigned_mentor,
 )
-from src.screens.mentor_screen import _format_acceptance_error, mentor_screen
+from src.screens.mentor_screen import (
+    _format_acceptance_error,
+    _show_mentor_setup_error,
+    mentor_screen,
+)
 
 
 class MentorAttendanceThresholdTests(unittest.TestCase):
@@ -56,6 +61,44 @@ class MentorAttendanceThresholdTests(unittest.TestCase):
     def test_empty_attendance_is_zero(self):
         held, attended, percentage = calculate_attendance([])
         self.assertEqual((held, attended, percentage), (0, 0, 0))
+
+
+class StudentMentorAssignmentTests(unittest.TestCase):
+    @patch("src.database.mentor_db.supabase")
+    def test_returns_active_accepted_mentor_for_student(self, supabase):
+        table = supabase.table.return_value
+        table.select.return_value = table
+        table.eq.return_value = table
+        table.limit.return_value = table
+        table.execute.return_value = SimpleNamespace(data=[{
+            "mentors": {
+                "full_name": "Asha Mentor",
+                "email": "asha@example.com",
+                "department": "Computer Science",
+                "is_active": True,
+            },
+        }])
+
+        mentor = get_student_assigned_mentor(10)
+
+        self.assertEqual(mentor["full_name"], "Asha Mentor")
+        self.assertIn(unittest.mock.call("student_id", 10), table.eq.call_args_list)
+        self.assertIn(unittest.mock.call("status", "accepted"), table.eq.call_args_list)
+        self.assertIn(unittest.mock.call("is_active", True), table.eq.call_args_list)
+        self.assertIn(
+            unittest.mock.call("mentors.is_active", True),
+            table.eq.call_args_list,
+        )
+
+    @patch("src.database.mentor_db.supabase")
+    def test_returns_none_without_an_accepted_mentor(self, supabase):
+        table = supabase.table.return_value
+        table.select.return_value = table
+        table.eq.return_value = table
+        table.limit.return_value = table
+        table.execute.return_value = SimpleNamespace(data=[])
+
+        self.assertIsNone(get_student_assigned_mentor(10))
 
 
 class MentorAccountTests(unittest.TestCase):
@@ -264,6 +307,15 @@ class MentorAssignmentTests(unittest.TestCase):
 
 
 class MentorPortalRoutingTests(unittest.TestCase):
+    @patch("src.screens.mentor_screen.st")
+    def test_dns_failure_shows_supabase_connection_guidance(self, streamlit):
+        _show_mentor_setup_error(OSError(11001, "getaddrinfo failed"))
+
+        streamlit.error.assert_called_once_with(
+            "ClassLens.ai could not resolve the Supabase server address."
+        )
+        self.assertIn("verify SUPABASE_URL", streamlit.info.call_args.args[0])
+
     def test_duplicate_acceptance_error_explains_required_migration(self):
         message = _format_acceptance_error(
             "duplicate key value violates unique constraint "

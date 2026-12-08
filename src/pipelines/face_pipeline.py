@@ -2,6 +2,7 @@
 
 import logging
 
+import cv2
 import dlib
 import numpy as np
 import face_recognition_models
@@ -15,10 +16,11 @@ from src.pipelines.face_matching import (
     evaluate_face_match_details,
     match_face_embeddings,
 )
+from src.pipelines.face_registration import REGISTRATION_POSES
 
 
 FACE_EMBEDDING_SIZE = 128
-REQUIRED_FACE_POSES = ('front', 'left', 'right')
+REQUIRED_FACE_POSES = REGISTRATION_POSES
 logger = logging.getLogger(__name__)
 
 
@@ -47,6 +49,16 @@ def load_cnn_detector():
     )
 
 
+@st.cache_resource
+def load_profile_face_detector():
+    profile_cascade = cv2.CascadeClassifier(
+        cv2.data.haarcascades + "haarcascade_profileface.xml"
+    )
+    if profile_cascade.empty():
+        raise RuntimeError("Could not load OpenCV's profile-face detector.")
+    return profile_cascade
+
+
 def _detect_faces_with_fallback(image_np, upsample=1):
     """Try frontal detector; fall back to CNN if no faces found (for profiles)."""
     detector, _, _ = load_dlib_models()
@@ -56,6 +68,68 @@ def _detect_faces_with_fallback(image_np, upsample=1):
         cnn_faces = cnn(image_np, upsample)
         faces = [f.rect for f in cnn_faces]
     return faces
+
+
+def _detect_faces_for_registration(image_np):
+    detector, _, _ = load_dlib_models()
+    faces = detector(image_np, 1)
+    if faces:
+        return faces, False
+
+    profile_detector = load_profile_face_detector()
+    gray = cv2.cvtColor(image_np, cv2.COLOR_RGB2GRAY)
+    candidates = []
+    for mirrored in (False, True):
+        detection_image = cv2.flip(gray, 1) if mirrored else gray
+        for x, y, width, height in profile_detector.detectMultiScale(
+            detection_image,
+            scaleFactor=1.1,
+            minNeighbors=4,
+            minSize=(40, 40),
+        ):
+            if mirrored:
+                x = gray.shape[1] - x - width
+            left = max(0, x - round(width * 0.12))
+            top = max(0, y - round(height * 0.08))
+            right = min(gray.shape[1] - 1, x + width + round(width * 0.12))
+            bottom = min(gray.shape[0] - 1, y + height + round(height * 0.12))
+            candidates.append(dlib.rectangle(left, top, right, bottom))
+
+    candidates.sort(
+        key=lambda rect: (rect.right() - rect.left())
+        * (rect.bottom() - rect.top()),
+        reverse=True,
+    )
+    faces = []
+    for candidate in candidates:
+        candidate_area = max(
+            (candidate.right() - candidate.left())
+            * (candidate.bottom() - candidate.top()),
+            1,
+        )
+        overlaps_existing = False
+        for existing in faces:
+            left = max(candidate.left(), existing.left())
+            top = max(candidate.top(), existing.top())
+            right = min(candidate.right(), existing.right())
+            bottom = min(candidate.bottom(), existing.bottom())
+            intersection = max(0, right - left) * max(0, bottom - top)
+            existing_area = max(
+                (existing.right() - existing.left())
+                * (existing.bottom() - existing.top()),
+                1,
+            )
+            if intersection / min(candidate_area, existing_area) > 0.5:
+                overlaps_existing = True
+                break
+        if not overlaps_existing:
+            faces.append(candidate)
+
+    if faces:
+        return faces, True
+    cnn = load_cnn_detector()
+    faces = [face.rect for face in cnn(image_np, 1)]
+    return faces, False
 
 
 def get_face_embeddings(image_np, expected_face_count=0):
@@ -126,19 +200,10 @@ def estimate_face_orientation(shape):
     yaw = float(np.degrees(np.arctan2(nose[0] - eye_mid[0], eye_distance)))
 
     # Approximate zones — no strict angles required:
-    # left_profile / right_profile: past ~40° (ear starting to face camera)
     # left / right: any noticeable turn from 15° up to 80°
     # front: broadly centred (within 25°)
-    if yaw < -80:
-        label = 'left_profile'
-    elif yaw < -40:
-        label = 'left_profile'
-    elif yaw < -15:
+    if yaw < -15:
         label = 'left'
-    elif yaw > 80:
-        label = 'right_profile'
-    elif yaw > 40:
-        label = 'right_profile'
     elif yaw > 15:
         label = 'right'
     else:
@@ -146,22 +211,52 @@ def estimate_face_orientation(shape):
     return yaw, label
 
 
-def analyze_face_capture(image_np):
+def _classify_profile_pose(
+    jaw_distance_ratio,
+    nose_offset,
+    profile_face_detected=False,
+):
+    minimum_jaw_ratio = 1.4 if profile_face_detected else 1.55
+    minimum_nose_offset = 0.04 if profile_face_detected else 0.06
+    if (
+        jaw_distance_ratio < minimum_jaw_ratio
+        or abs(nose_offset) < minimum_nose_offset
+    ):
+        return None
+    return "left_profile" if nose_offset > 0 else "right_profile"
+
+
+def _classify_capture_pose(
+    jaw_distance_ratio,
+    nose_offset,
+    profile_face_detected=False,
+):
+    profile_pose = _classify_profile_pose(
+        jaw_distance_ratio,
+        nose_offset,
+        profile_face_detected=profile_face_detected,
+    )
+    if profile_pose is not None:
+        return profile_pose
+    if abs(nose_offset) < 0.04:
+        return "front"
+    return "left" if nose_offset > 0 else "right"
+
+
+def _analyze_face_capture(image_np):
     _, sp, facerec = load_dlib_models()
     if image_np.ndim != 3 or image_np.shape[2] != 3:
         return None
-    faces = _detect_faces_with_fallback(image_np, upsample=1)
+    faces, profile_face_detected = _detect_faces_for_registration(image_np)
     if len(faces) != 1:
         return {'face_count': len(faces), 'valid': False}
 
     face = faces[0]
     shape = sp(image_np, face)
-    embedding = np.asarray(
-        facerec.compute_face_descriptor(image_np, shape, 0),
+    points = np.array(
+        [[shape.part(index).x, shape.part(index).y] for index in range(68)],
         dtype=np.float64,
     )
-    yaw, pose_label = estimate_face_orientation(shape)
-
     gray = np.asarray(
         Image.fromarray(image_np).convert("L"),
         dtype=np.float64,
@@ -177,6 +272,21 @@ def analyze_face_capture(image_np):
     face_width = max(face.right() - face.left(), 1)
     face_height = max(face.bottom() - face.top(), 1)
     face_ratio = ((face_width * face_height) / float(gray.shape[0] * gray.shape[1]))
+    left_jaw_distance = float(np.linalg.norm(points[30] - points[0]))
+    right_jaw_distance = float(np.linalg.norm(points[30] - points[16]))
+    jaw_distance_ratio = (
+        max(left_jaw_distance, right_jaw_distance)
+        / max(min(left_jaw_distance, right_jaw_distance), 1.0)
+    )
+    nose_offset = float(
+        (points[30, 0] - (face.left() + face.right()) / 2.0)
+        / max(face.right() - face.left(), 1)
+    )
+    pose_label = _classify_capture_pose(
+        jaw_distance_ratio,
+        nose_offset,
+        profile_face_detected=profile_face_detected,
+    )
 
     quality_parts = [
         1.0 if 35 <= brightness <= 235 else max(0.0, 1.0 - abs(brightness - 135.0) / 135.0),
@@ -188,21 +298,39 @@ def analyze_face_capture(image_np):
     valid = (
         brightness >= 30
         and sharpness >= 2.0
-        and face_ratio >= 0.008
+        and (
+            face_ratio >= 0.008
+            or (
+                pose_label in {'left_profile', 'right_profile'}
+                and face_ratio >= 0.005
+            )
+        )
     )
-    return {
+    result = {
         'face_count': 1,
         'valid': bool(valid),
-        'embedding': embedding,
         'pose_label': pose_label,
-        'yaw_degrees': yaw,
+        'landmarks': np.round(
+            points / np.array((gray.shape[1], gray.shape[0])),
+            4,
+        ).tolist(),
         'quality_score': quality_score,
         'brightness': brightness,
         'sharpness': sharpness,
         'face_ratio': face_ratio,
+        'nose_offset': nose_offset,
         'box': (int(left), int(top), int(right), int(bottom)),
         'image_shape': (int(gray.shape[0]), int(gray.shape[1])),
     }
+    result['embedding'] = np.asarray(
+        facerec.compute_face_descriptor(image_np, shape, 0),
+        dtype=np.float64,
+    )
+    return result
+
+
+def analyze_face_capture(image_np):
+    return _analyze_face_capture(image_np)
 
 
 def predict_attendance_details(
